@@ -16,14 +16,16 @@ use tracing::info;
 pub(crate) struct ModelsCacheManager {
     cache_path: PathBuf,
     cache_ttl: Duration,
+    provider_identity: String,
 }
 
 impl ModelsCacheManager {
     /// Create a new cache manager with the given path and TTL.
-    pub(crate) fn new(cache_path: PathBuf, cache_ttl: Duration) -> Self {
+    pub(crate) fn new(cache_path: PathBuf, cache_ttl: Duration, provider_identity: String) -> Self {
         Self {
             cache_path,
             cache_ttl,
+            provider_identity,
         }
     }
 
@@ -56,6 +58,13 @@ impl ModelsCacheManager {
             );
             return None;
         }
+        if cache.provider_identity.as_deref() != Some(&self.provider_identity) {
+            info!(
+                cache_path = %self.cache_path.display(),
+                "models cache: provider identity mismatch"
+            );
+            return None;
+        }
         if !cache.is_fresh(self.cache_ttl) {
             info!(
                 cache_path = %self.cache_path.display(),
@@ -84,6 +93,7 @@ impl ModelsCacheManager {
             fetched_at: Utc::now(),
             etag,
             client_version: Some(client_version),
+            provider_identity: Some(self.provider_identity.clone()),
             models: models.to_vec(),
         };
         if let Err(err) = self.save_internal(&cache).await {
@@ -97,6 +107,12 @@ impl ModelsCacheManager {
             Some(cache) => cache,
             None => return Err(io::Error::new(ErrorKind::NotFound, "cache not found")),
         };
+        if cache.provider_identity.as_deref() != Some(&self.provider_identity) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "cache provider identity mismatch",
+            ));
+        }
         cache.fetched_at = Utc::now();
         self.save_internal(&cache).await
     }
@@ -165,6 +181,8 @@ pub(crate) struct ModelsCache {
     pub(crate) etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) client_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_identity: Option<String>,
     pub(crate) models: Vec<ModelInfo>,
 }
 

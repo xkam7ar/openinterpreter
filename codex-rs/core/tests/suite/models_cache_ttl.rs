@@ -7,6 +7,7 @@ use chrono::DateTime;
 use chrono::TimeZone;
 use chrono::Utc;
 use codex_login::CodexAuth;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_models_manager::client_version_to_whole;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::config_types::ReasoningSummary;
@@ -172,6 +173,7 @@ async fn uses_cache_when_version_matches() -> Result<()> {
                 fetched_at: Utc::now(),
                 etag: None,
                 client_version: Some(client_version_to_whole()),
+                provider_identity: Some(OPENAI_PROVIDER_ID.to_string()),
                 models: vec![cached_model],
             };
             let cache_path = home.join(CACHE_FILE);
@@ -222,6 +224,7 @@ async fn refreshes_when_cache_version_missing() -> Result<()> {
                 fetched_at: Utc::now(),
                 etag: None,
                 client_version: None,
+                provider_identity: None,
                 models: vec![cached_model],
             };
             let cache_path = home.join(CACHE_FILE);
@@ -273,6 +276,7 @@ async fn refreshes_when_cache_version_differs() -> Result<()> {
                 fetched_at: Utc::now(),
                 etag: None,
                 client_version: Some(format!("{client_version}-diff")),
+                provider_identity: None,
                 models: vec![cached_model],
             };
             let cache_path = home.join(CACHE_FILE);
@@ -338,6 +342,8 @@ struct ModelsCache {
     etag: Option<String>,
     #[serde(default)]
     client_version: Option<String>,
+    #[serde(default)]
+    provider_identity: Option<String>,
     models: Vec<ModelInfo>,
 }
 

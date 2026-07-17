@@ -264,9 +264,10 @@ pub fn build_models_manager(
     auth_manager: Arc<AuthManager>,
 ) -> SharedModelsManager {
     let provider = create_model_provider(config.model_provider.clone(), Some(auth_manager));
-    provider.models_manager(
+    provider.models_manager_for_provider(
         config.codex_home.to_path_buf(),
         config.model_catalog.clone(),
+        config.model_provider_id.clone(),
     )
 }
 

@@ -198,12 +198,34 @@ fn openai_manager_for_tests(
     )
 }
 
+fn openai_manager_for_provider_tests(
+    codex_home: std::path::PathBuf,
+    endpoint_client: Arc<dyn ModelsEndpointClient>,
+    provider_identity: &str,
+) -> OpenAiModelsManager {
+    OpenAiModelsManager::new_with_base_models_for_provider(
+        codex_home,
+        endpoint_client,
+        Some(AuthManager::from_auth_for_testing(
+            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        )),
+        Vec::new(),
+        provider_identity.to_string(),
+    )
+}
+
 fn openai_manager_for_tests_with_auth(
     codex_home: std::path::PathBuf,
     endpoint_client: Arc<dyn ModelsEndpointClient>,
     auth_manager: Option<Arc<AuthManager>>,
 ) -> OpenAiModelsManager {
-    OpenAiModelsManager::new(codex_home, endpoint_client, auth_manager)
+    OpenAiModelsManager::new_with_base_models_for_provider(
+        codex_home,
+        endpoint_client,
+        auth_manager,
+        Vec::new(),
+        "test-provider".to_string(),
+    )
 }
 
 fn static_manager_for_tests(model_catalog: ModelsResponse) -> StaticModelsManager {
@@ -699,6 +721,90 @@ async fn refresh_available_models_uses_cache_when_fresh() {
         1,
         "cache hit should avoid a second model fetch"
     );
+}
+
+#[tokio::test]
+async fn refresh_available_models_treats_identity_less_cache_as_a_miss() {
+    let codex_home = tempdir().expect("temp dir");
+    let initial_models = vec![remote_model("initial", "Initial", /*priority*/ 5)];
+    let initial_endpoint = TestModelsEndpoint::new(vec![initial_models]);
+    let initial_manager = openai_manager_for_provider_tests(
+        codex_home.path().to_path_buf(),
+        initial_endpoint,
+        "provider-a",
+    );
+
+    initial_manager
+        .refresh_available_models(
+            RefreshStrategy::OnlineIfUncached,
+            &DEFAULT_HTTP_CLIENT_FACTORY,
+        )
+        .await
+        .expect("initial refresh succeeds");
+    initial_manager
+        .cache_manager
+        .as_ref()
+        .expect("cached model manager")
+        .mutate_cache_for_test(|cache| cache.provider_identity = None)
+        .await
+        .expect("cache mutation succeeds");
+
+    let refreshed_models = vec![remote_model("refreshed", "Refreshed", /*priority*/ 5)];
+    let refreshed_endpoint = TestModelsEndpoint::new(vec![refreshed_models.clone()]);
+    let refreshed_manager = openai_manager_for_provider_tests(
+        codex_home.path().to_path_buf(),
+        refreshed_endpoint.clone(),
+        "provider-a",
+    );
+
+    refreshed_manager
+        .refresh_available_models(
+            RefreshStrategy::OnlineIfUncached,
+            &DEFAULT_HTTP_CLIENT_FACTORY,
+        )
+        .await
+        .expect("refresh after legacy cache succeeds");
+
+    assert_models_contain(
+        &refreshed_manager.get_remote_models().await,
+        &refreshed_models,
+    );
+    assert_eq!(
+        refreshed_endpoint.fetch_count(),
+        1,
+        "identity-less cache should not be reused"
+    );
+}
+
+#[tokio::test]
+async fn renew_cache_ttl_rejects_a_different_provider_identity() {
+    let codex_home = tempdir().expect("temp dir");
+    let models = vec![remote_model("cached", "Cached", /*priority*/ 5)];
+    let endpoint = TestModelsEndpoint::new(vec![models]);
+    let manager =
+        openai_manager_for_provider_tests(codex_home.path().to_path_buf(), endpoint, "provider-a");
+
+    manager
+        .refresh_available_models(
+            RefreshStrategy::OnlineIfUncached,
+            &DEFAULT_HTTP_CLIENT_FACTORY,
+        )
+        .await
+        .expect("initial refresh succeeds");
+    let cache_manager = manager
+        .cache_manager
+        .as_ref()
+        .expect("cached model manager");
+    cache_manager
+        .mutate_cache_for_test(|cache| cache.provider_identity = Some("provider-b".to_string()))
+        .await
+        .expect("cache mutation succeeds");
+
+    let err = cache_manager
+        .renew_cache_ttl()
+        .await
+        .expect_err("wrong provider must not renew cache TTL");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[tokio::test]

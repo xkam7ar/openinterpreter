@@ -207,6 +207,20 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
         config_model_catalog: Option<ModelsResponse>,
     ) -> SharedModelsManager;
 
+    /// Creates a cache-enabled model manager for a configured provider identity.
+    ///
+    /// Callers that do not have the configured provider ID use `models_manager`,
+    /// which may conservatively disable disk caching.
+    fn models_manager_for_provider(
+        &self,
+        codex_home: PathBuf,
+        config_model_catalog: Option<ModelsResponse>,
+        provider_id: String,
+    ) -> SharedModelsManager {
+        let _ = provider_id;
+        self.models_manager(codex_home, config_model_catalog)
+    }
+
     /// Creates a model manager with caching disabled.
     ///
     /// Providers that fetch model catalogs should override this method. The default uses an
@@ -334,8 +348,17 @@ impl ModelProvider for ConfiguredModelProvider {
 
     fn models_manager(
         &self,
+        _codex_home: PathBuf,
+        config_model_catalog: Option<ModelsResponse>,
+    ) -> SharedModelsManager {
+        self.models_manager_without_cache(config_model_catalog)
+    }
+
+    fn models_manager_for_provider(
+        &self,
         codex_home: PathBuf,
         config_model_catalog: Option<ModelsResponse>,
+        provider_id: String,
     ) -> SharedModelsManager {
         match config_model_catalog {
             Some(model_catalog) => Arc::new(StaticModelsManager::new(
@@ -347,11 +370,12 @@ impl ModelProvider for ConfiguredModelProvider {
                     self.info.clone(),
                     self.auth_manager.clone(),
                 ));
-                Arc::new(OpenAiModelsManager::new_with_base_models(
+                Arc::new(OpenAiModelsManager::new_with_base_models_for_provider(
                     codex_home,
                     endpoint,
                     self.auth_manager.clone(),
                     bundled_provider_model_infos(&self.info),
+                    provider_id,
                 ))
             }
         }
@@ -383,6 +407,8 @@ impl ModelProvider for ConfiguredModelProvider {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
 
     use codex_http_client::HttpClientFactory;
     use codex_http_client::OutboundProxyPolicy;
@@ -428,6 +454,39 @@ mod tests {
 
     fn test_codex_home() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("codex-model-provider-test-{}", std::process::id()))
+    }
+
+    struct ScopedTempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl ScopedTempDir {
+        fn new() -> Self {
+            static NEXT_TEMP_DIR_ID: AtomicU64 = AtomicU64::new(0);
+
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "codex-model-provider-cache-test-{}-{}",
+                    std::process::id(),
+                    NEXT_TEMP_DIR_ID.fetch_add(1, Ordering::Relaxed),
+                ));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self { path },
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("temporary Codex home should be created: {error}"),
+                }
+            }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 
     fn provider_for(base_url: String) -> ModelProviderInfo {
@@ -819,6 +878,100 @@ mod tests {
                 .models
                 .iter()
                 .any(|model| model.slug == "provider-model")
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_providers_with_the_same_name_do_not_share_models_cache() {
+        let provider_a_server = MockServer::start().await;
+        let provider_b_server = MockServer::start().await;
+        let provider_a_models = vec![remote_model("provider-a-model")];
+        let provider_b_models = vec![remote_model("provider-b-model")];
+
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(ModelsResponse {
+                        models: provider_a_models,
+                    }),
+            )
+            .expect(1)
+            .mount(&provider_a_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_json(ModelsResponse {
+                        models: provider_b_models.clone(),
+                    }),
+            )
+            .expect(1)
+            .mount(&provider_b_server)
+            .await;
+
+        let codex_home = ScopedTempDir::new();
+        let auth_manager = || {
+            Some(AuthManager::from_auth_for_testing(
+                CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+            ))
+        };
+        let provider_a =
+            create_model_provider(provider_for(provider_a_server.uri()), auth_manager());
+        let provider_a_manager = provider_a.models_manager_for_provider(
+            codex_home.path().to_path_buf(),
+            /*config_model_catalog*/ None,
+            "provider-a".to_string(),
+        );
+        provider_a_manager
+            .raw_model_catalog(
+                RefreshStrategy::OnlineIfUncached,
+                HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            )
+            .await;
+
+        let provider_b =
+            create_model_provider(provider_for(provider_b_server.uri()), auth_manager());
+        let provider_b_manager = provider_b.models_manager_for_provider(
+            codex_home.path().to_path_buf(),
+            /*config_model_catalog*/ None,
+            "provider-b".to_string(),
+        );
+        let provider_b_catalog = provider_b_manager
+            .raw_model_catalog(
+                RefreshStrategy::OnlineIfUncached,
+                HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            )
+            .await;
+
+        assert!(
+            provider_b_catalog
+                .models
+                .iter()
+                .any(|model| model.slug == "provider-b-model"),
+            "provider B should load its own models"
+        );
+
+        let provider_b_again = provider_b.models_manager_for_provider(
+            codex_home.path().to_path_buf(),
+            /*config_model_catalog*/ None,
+            "provider-b".to_string(),
+        );
+        let provider_b_cached_catalog = provider_b_again
+            .raw_model_catalog(
+                RefreshStrategy::OnlineIfUncached,
+                HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            )
+            .await;
+        assert!(
+            provider_b_cached_catalog
+                .models
+                .iter()
+                .any(|model| model.slug == "provider-b-model"),
+            "same provider should reuse its cache"
         );
     }
 }

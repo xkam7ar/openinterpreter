@@ -233,7 +233,11 @@ pub struct StaticModelsManager {
 }
 
 impl OpenAiModelsManager {
-    /// Construct an OpenAI-compatible remote model manager.
+    /// Construct an OpenAI-compatible remote model manager with disk caching
+    /// disabled.
+    ///
+    /// Use [`Self::new_with_base_models_for_provider`] when a stable,
+    /// non-secret provider identity is available and disk caching is desired.
     pub fn new(
         codex_home: PathBuf,
         endpoint_client: Arc<dyn ModelsEndpointClient>,
@@ -243,16 +247,36 @@ impl OpenAiModelsManager {
     }
 
     /// Construct an OpenAI-compatible model manager seeded with provider-local
-    /// models before any live `/models` refresh is available.
+    /// models before any live `/models` refresh is available, with disk caching
+    /// disabled.
+    ///
+    /// Use [`Self::new_with_base_models_for_provider`] when a stable,
+    /// non-secret provider identity is available and disk caching is desired.
     pub fn new_with_base_models(
-        codex_home: PathBuf,
+        _codex_home: PathBuf,
         endpoint_client: Arc<dyn ModelsEndpointClient>,
         auth_manager: Option<Arc<AuthManager>>,
         base_models: Vec<ModelInfo>,
     ) -> Self {
+        Self::new_without_cache_with_base_models(endpoint_client, auth_manager, base_models)
+    }
+
+    /// Construct an OpenAI-compatible model manager for a stable, non-secret
+    /// provider identity.
+    pub fn new_with_base_models_for_provider(
+        codex_home: PathBuf,
+        endpoint_client: Arc<dyn ModelsEndpointClient>,
+        auth_manager: Option<Arc<AuthManager>>,
+        base_models: Vec<ModelInfo>,
+        provider_identity: String,
+    ) -> Self {
         let cache_path = codex_home.join(MODEL_CACHE_FILE);
         Self::new_with_cache_manager(
-            Some(ModelsCacheManager::new(cache_path, DEFAULT_MODEL_CACHE_TTL)),
+            Some(ModelsCacheManager::new(
+                cache_path,
+                DEFAULT_MODEL_CACHE_TTL,
+                provider_identity,
+            )),
             endpoint_client,
             auth_manager,
             base_models,
@@ -511,8 +535,6 @@ impl OpenAiModelsManager {
             codex_otel::start_global_timer("codex.remote_models.load_cache.duration_ms", &[]);
         let client_version = crate::client_version_to_whole();
         info!(client_version, "models cache: evaluating cache eligibility");
-        // TODO(celia-oai): Include provider identity in cache eligibility so switching
-        // providers does not reuse a fresh models_cache.json entry from another provider.
         let cache = match cache_manager.load_fresh(&client_version).await {
             Some(cache) => cache,
             None => {
