@@ -1,31 +1,52 @@
-//! Shared formatting for user-facing `codex resume` command hints.
+//! Shared formatting for user-facing resume command hints.
 
+use codex_product_info::Product;
 use codex_protocol::ThreadId;
 use codex_shell_command::parse_command::shlex_join;
 
 pub fn resume_command(thread_name: Option<&str>, thread_id: Option<ThreadId>) -> Option<String> {
+    resume_command_for_product(Product::current(), thread_name, thread_id)
+}
+
+fn resume_command_for_product(
+    product: Product,
+    thread_name: Option<&str>,
+    thread_id: Option<ThreadId>,
+) -> Option<String> {
     let resume_target = thread_name
         .filter(|name| !name.is_empty())
         .map(str::to_string)
         .or_else(|| thread_id.map(|thread_id| thread_id.to_string()));
     resume_target.map(|target| {
+        let command_name = product.command_name();
         let needs_double_dash = target.starts_with('-');
         let escaped = shlex_join(&[target]);
         if needs_double_dash {
-            format!("codex resume -- {escaped}")
+            format!("{command_name} resume -- {escaped}")
         } else {
-            format!("codex resume {escaped}")
+            format!("{command_name} resume {escaped}")
         }
     })
 }
 
 pub fn resume_hint(thread_name: Option<&str>, thread_id: Option<ThreadId>) -> Option<String> {
+    resume_hint_for_product(Product::current(), thread_name, thread_id)
+}
+
+fn resume_hint_for_product(
+    product: Product,
+    thread_name: Option<&str>,
+    thread_id: Option<ThreadId>,
+) -> Option<String> {
     let thread_id = thread_id?;
     match thread_name.filter(|name| !name.is_empty()) {
-        Some(thread_name) => Some(format!(
-            "codex resume, then select {thread_name} ({thread_id})"
-        )),
-        None => resume_command(/*thread_name*/ None, Some(thread_id)),
+        Some(thread_name) => {
+            let command_name = product.command_name();
+            Some(format!(
+                "{command_name} resume, then select {thread_name} ({thread_id})"
+            ))
+        }
+        None => resume_command_for_product(product, /*thread_name*/ None, Some(thread_id)),
     }
 }
 
@@ -70,6 +91,30 @@ mod tests {
 
         let command = resume_command(Some("quote'case"), /*thread_id*/ None);
         assert_eq!(command, Some("codex resume \"quote'case\"".to_string()));
+    }
+
+    #[test]
+    fn uses_open_interpreter_resume_command() {
+        let command = resume_command_for_product(
+            codex_product_info::Product::OpenInterpreter,
+            Some("my-thread"),
+            /*thread_id*/ None,
+        );
+        assert_eq!(command, Some("interpreter resume my-thread".to_string()));
+
+        let thread_id = ThreadId::from_string("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let hint = resume_hint_for_product(
+            codex_product_info::Product::OpenInterpreter,
+            Some("my-thread"),
+            Some(thread_id),
+        );
+        assert_eq!(
+            hint,
+            Some(
+                "interpreter resume, then select my-thread (123e4567-e89b-12d3-a456-426614174000)"
+                    .to_string()
+            )
+        );
     }
 
     #[test]

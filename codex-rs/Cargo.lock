@@ -4459,6 +4459,7 @@ name = "codex-utils-cli"
 version = "0.0.30"
 dependencies = [
  "clap",
+ "codex-product-info",
  "codex-protocol",
  "codex-shell-command",
  "pretty_assertions",
