@@ -368,5 +368,143 @@ class InstallShLatestResolutionTests(unittest.TestCase):
                 )
 
 
+class InstallShVisibleDirectoryCollisionTests(unittest.TestCase):
+    def create_cached_package(self, tmp: Path) -> tuple[Path, Path]:
+        target = current_installer_target()
+        release_name = f"0.2.0-{target}"
+        codex_home = tmp / "home"
+        release_dir = (
+            codex_home / "packages" / "standalone" / "releases" / release_name
+        )
+        (release_dir / "bin").mkdir(parents=True)
+        (release_dir / "codex-path").mkdir()
+        (release_dir / "codex-resources").mkdir()
+        write_executable(
+            release_dir / "bin" / "interpreter",
+            "#!/bin/sh\nprintf 'interpreter 0.2.0\\n'\n",
+        )
+        write_executable(
+            release_dir / "bin" / "codex-code-mode-host", "#!/bin/sh\nexit 0\n"
+        )
+        write_executable(release_dir / "codex-path" / "rg", "#!/bin/sh\nexit 0\n")
+        if "linux" in target:
+            write_executable(
+                release_dir / "codex-resources" / "bwrap", "#!/bin/sh\nexit 0\n"
+            )
+        (release_dir / "codex-package.json").write_text(
+            '{"entrypoint":"bin/interpreter"}\n', encoding="utf-8"
+        )
+        return codex_home, release_dir
+
+    def run_cached_package_installer(
+        self, tmp: Path, codex_home: Path, install_dir: Path
+    ) -> subprocess.CompletedProcess[str]:
+        package_asset = f"open-interpreter-package-{current_installer_target()}.tar.gz"
+        release_json = tmp / "release.json"
+        release_json.write_text(
+            json.dumps(
+                {
+                    "assets": [
+                        {
+                            "name": package_asset,
+                            "digest": "sha256:" + "0" * 64,
+                        },
+                        {
+                            "name": "codex-package_SHA256SUMS",
+                            "digest": "sha256:" + "0" * 64,
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_bin = tmp / "fake-bin"
+        fake_bin.mkdir()
+        fake_curl = fake_bin / "curl"
+        fake_curl.write_text(
+            f"#!/bin/sh\ncat {quote(str(release_json))}\n", encoding="utf-8"
+        )
+        fake_curl.chmod(fake_curl.stat().st_mode | stat.S_IXUSR)
+
+        return subprocess.run(
+            [str(INSTALL_SH), "--release", "0.2.0"],
+            cwd=REPO_ROOT,
+            env={
+                **os.environ,
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                "CODEX_GITHUB_REPO": "openinterpreter/openinterpreter",
+                "CODEX_INSTALL_PRODUCT_NAME": "Open Interpreter",
+                "CODEX_PACKAGE_ASSET_STEM": "open-interpreter-package",
+                "CODEX_COMMAND_NAME": "interpreter",
+                "CODEX_RELEASE_TAG_PREFIX": "rust-v",
+                "CODEX_NON_INTERACTIVE": "1",
+                "CODEX_HOME": str(codex_home),
+                "CODEX_INSTALL_DIR": str(install_dir),
+            },
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+    def assert_collision_preserved_source(
+        self, result: subprocess.CompletedProcess[str], managed_executable: Path
+    ) -> None:
+        self.assertFalse(
+            managed_executable.is_symlink(),
+            "installer replaced the managed executable with a self-referential symlink",
+        )
+        self.assertTrue(managed_executable.is_file())
+        self.assertEqual(
+            managed_executable.read_text(encoding="utf-8"),
+            "#!/bin/sh\nprintf 'interpreter 0.2.0\\n'\n",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("managed source directory", result.stderr)
+        self.assertNotIn("Too many levels", result.stderr)
+
+    def test_current_bin_install_directory_preserves_managed_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            codex_home, release_dir = self.create_cached_package(tmp)
+            current = codex_home / "packages" / "standalone" / "current"
+            current.symlink_to(release_dir, target_is_directory=True)
+
+            result = self.run_cached_package_installer(tmp, codex_home, current / "bin")
+
+            self.assert_collision_preserved_source(
+                result, release_dir / "bin" / "interpreter"
+            )
+
+    def test_missing_current_bin_install_directory_preserves_managed_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            codex_home, release_dir = self.create_cached_package(tmp)
+            current = codex_home / "packages" / "standalone" / "current"
+
+            result = self.run_cached_package_installer(tmp, codex_home, current / "bin")
+
+            self.assertTrue(current.is_symlink())
+            self.assertTrue(current.samefile(release_dir))
+            self.assert_collision_preserved_source(
+                result, release_dir / "bin" / "interpreter"
+            )
+
+    def test_broken_current_bin_install_directory_preserves_managed_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            codex_home, release_dir = self.create_cached_package(tmp)
+            current = codex_home / "packages" / "standalone" / "current"
+            current.symlink_to(tmp / "missing-release", target_is_directory=True)
+
+            result = self.run_cached_package_installer(tmp, codex_home, current / "bin")
+
+            self.assertTrue(current.is_symlink())
+            self.assertTrue(current.samefile(release_dir))
+            self.assert_collision_preserved_source(
+                result, release_dir / "bin" / "interpreter"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -902,6 +902,24 @@ package_entrypoint_relative_path() {
   fi
 }
 
+canonical_directory() {
+  (
+    cd -P "$1" 2>/dev/null && pwd -P
+  )
+}
+
+ensure_visible_directory_is_not_managed_source() {
+  release_dir="$1"
+  command_relative_path="$(package_entrypoint_relative_path "$release_dir")"
+  visible_dir="$(canonical_directory "$BIN_DIR" || true)"
+  managed_source_dir="$(canonical_directory "$(dirname "$CURRENT_LINK/$command_relative_path")" || true)"
+
+  if [ -n "$visible_dir" ] && [ "$visible_dir" = "$managed_source_dir" ]; then
+    echo "Configured install directory $BIN_DIR resolves to the managed source directory $managed_source_dir. Choose a different install directory, such as ~/.local/bin, and rerun the installer." >&2
+    exit 1
+  fi
+}
+
 update_visible_command() {
   release_dir="$1"
   mkdir -p "$BIN_DIR"
@@ -1077,6 +1095,7 @@ if ! release_dir_is_complete "$release_dir" "$resolved_version" "$vendor_target"
   fi
 fi
 update_current_link "$release_dir"
+ensure_visible_directory_is_not_managed_source "$release_dir"
 update_visible_command "$release_dir"
 add_to_path
 verify_visible_command
